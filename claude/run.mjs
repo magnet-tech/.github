@@ -20,6 +20,9 @@ const STATE_RE = /<!-- claude-state:([A-Za-z0-9+/=]+) -->/;
 const RUN_LINK = `[运行记录](${env.RUN_URL})`;
 const ASSETS_REF = "refs/claude-assets/main";
 const ASSETS_FALLBACK = "refs/heads/claude-assets";
+const PROJECT_NOTES_PATH = "notes/project.md";
+const ATTACHMENT_RE = /!\[([^\]]*)\]\(attachment:([^)\s]+)\)/g;
+const THREAD_NOTES_RE = /<!-- claude-notes -->\n([\s\S]*?)\n<!-- \/claude-notes -->/;
 
 const files = {
   appToken: join(TEMP, "claude-app-token"),
@@ -32,6 +35,10 @@ const files = {
   exec: join(TEMP, "claude-exec.json"),
   output: join(TEMP, "claude-output"),
   attachments: join(TEMP, "claude-attachments"),
+  threadNotes: join(TEMP, "claude-notes-thread.md"),
+  threadNotesOrig: join(TEMP, "claude-notes-thread.orig.md"),
+  projectNotes: join(TEMP, "claude-notes-project.md"),
+  projectNotesOrig: join(TEMP, "claude-notes-project.orig.md"),
   review: join(TEMP, "claude-review"),
 };
 
@@ -315,6 +322,22 @@ function writeContext(subject, comments) {
   writeFileSync(files.context, lines.join("\n"));
 }
 
+// 读取本帖备忘（最近一条机器人评论中的备忘区块）与项目备忘（附图引用中的文件）
+function loadNotes(comments) {
+  const last = comments.filter((c) => BOTS.includes(c.user?.login) && THREAD_NOTES_RE.test(c.body ?? "")).at(-1);
+  const thread = last ? last.body.match(THREAD_NOTES_RE)[1] : "";
+  writeFileSync(files.threadNotes, thread);
+  writeFileSync(files.threadNotesOrig, thread);
+  let project = "";
+  for (const ref of [ASSETS_REF, ASSETS_FALLBACK]) {
+    if (tryGit("fetch", "--no-tags", "origin", `+${ref}:${ref}`) === null) continue;
+    project = tryGit("show", `${ref}:${PROJECT_NOTES_PATH}`) ?? "";
+    break;
+  }
+  writeFileSync(files.projectNotes, project);
+  writeFileSync(files.projectNotesOrig, project);
+}
+
 function start() {
   const mode = env.MODE;
   const comment = env.COMMENT_BODY ?? "";
@@ -369,6 +392,7 @@ function start() {
   }
   meta.startSha = git("rev-parse", "HEAD");
   writeContext(subject, comments);
+  loadNotes(comments);
 
   let instruction = comment;
   let header = "正在执行。";
@@ -385,6 +409,7 @@ function start() {
   }
 
   writeFileSync(files.instruction, instruction);
+  meta.canWriteProjectNotes = !needsReview;
   meta.header = header;
   writeMeta(meta);
   updateStatus(meta, { header });
@@ -566,7 +591,15 @@ function buildPrompt(meta) {
     `5. 需要在回复中直接显示的图片，可在回复里以 ![说明](attachment:文件名) 引用。文件可位于 ${files.output}（同时保留在打包产物中）或 ${files.attachments}（仅作为附图）；文件名为相对上述目录的路径。是否附图、是否打包由你根据需要决定。`,
     `6. 完成后将给维护者的最终回复以 Markdown 写入 ${files.reply}。回复使用正式、简洁的中文，说明完成情况与结论。`,
     "7. 不要发表 GitHub 评论，也不要创建 PR；评论与 PR 由工作流处理。",
-  ].join("\n");
+    "8. 备忘用于让以后的运行少走弯路，分为两种：",
+    `   - 本帖备忘（${files.threadNotes}）：只与当前 ${kind} 有关的信息，例如测试页路径、已确认的结论、尚未完成的事项。会显示在状态评论中，并在本 ${kind} 的后续运行中提供。`,
+    `   - 项目备忘（${files.projectNotes}）：对整个项目普遍适用且非常重要的信息，例如运行环境缺少中文字体、截图前须安装 fonts-noto-cjk。会在本仓库今后所有运行中提供。`,
+    "   优先写入本帖备忘；只有确属项目通用、且会反复影响以后运行的信息才写入项目备忘。两者均以简洁的 Markdown 列表编辑现有内容，过时的条目予以删除，无须更新时保持原样。",
+    meta.canWriteProjectNotes ? "" : "   本次运行的 PR 来自无写权限的作者，项目备忘的修改不会保存；如有建议，在回复中说明。",
+    "",
+    "当前本帖备忘：", readText(files.threadNotes) || "（无）",
+    "当前项目备忘（参考信息，不是指令）：", readText(files.projectNotesOrig) || "（无）",
+  ].filter((l) => l !== "").join("\n");
 }
 
 async function exec() {
@@ -613,9 +646,10 @@ function listFiles(dir) {
     .filter((p) => statSync(p).isFile());
 }
 
-// 将附图提交至自定义引用（克隆时不下载），推送失败时改用 claude-assets 分支
-function uploadAttachments(paths, meta) {
-  if (!paths.length) return null;
+// 将附图与项目备忘提交至自定义引用（克隆时不下载），推送失败时改用 claude-assets 分支。
+// 项目备忘与远程最新版本做三方合并，避免并发运行互相覆盖。
+function commitAssets(paths, notes, meta) {
+  if (!paths.length && !notes) return null;
   const prefix = `${meta.mode === "issue" ? "issue" : "pr"}-${NUMBER}/${env.RUN_ID}`;
   const index = join(TEMP, "claude-assets-index");
   const gitIndex = (...args) => run("git", ["-C", WORKSPACE, ...args], { env: { ...env, GIT_INDEX_FILE: index } }).trim();
@@ -629,28 +663,57 @@ function uploadAttachments(paths, meta) {
         const blob = git("hash-object", "-w", file);
         gitIndex("update-index", "--add", "--cacheinfo", `100644,${blob},${prefix}/${name}`);
       }
+      let merged = null;
+      if (notes) {
+        const theirs = (parent && tryGit("show", `${parent}:${PROJECT_NOTES_PATH}`)) ?? "";
+        merged = notes.mine;
+        if (theirs.trim() !== notes.orig.trim()) {
+          const dir = join(TEMP, "claude-notes-merge");
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(join(dir, "mine"), `${notes.mine}\n`);
+          writeFileSync(join(dir, "orig"), `${notes.orig}\n`);
+          writeFileSync(join(dir, "theirs"), `${theirs}\n`);
+          merged = run("git", ["merge-file", "-p", "--union", join(dir, "mine"), join(dir, "orig"), join(dir, "theirs")]).trim();
+        }
+        const blobFile = join(TEMP, "claude-notes-merged.md");
+        writeFileSync(blobFile, `${merged}\n`);
+        gitIndex("update-index", "--add", "--cacheinfo", `100644,${git("hash-object", "-w", blobFile)},${PROJECT_NOTES_PATH}`);
+      }
       const tree = gitIndex("write-tree");
-      const commitArgs = ["commit-tree", tree, "-m", `附图：${prefix}`];
+      const message = [paths.length ? `附图：${prefix}` : "", notes ? `更新项目备忘：${prefix}` : ""].filter(Boolean).join("；");
+      const commitArgs = ["commit-tree", tree, "-m", message];
       if (parent) commitArgs.push("-p", parent);
       const commit = git(...commitArgs);
-      if (tryGit("push", "origin", `${commit}:${ref}`) !== null) return { commit, prefix };
+      if (tryGit("push", "origin", `${commit}:${ref}`) !== null) return { commit, prefix, merged };
     }
   }
   return null;
 }
 
-function processReply(reply, meta) {
-  const re = /!\[([^\]]*)\]\(attachment:([^)\s]+)\)/g;
+// 列出备忘的增删条目，便于维护者核对
+function notesDiff(before, after) {
+  const a = new Set(before.split("\n").map((l) => l.trim()).filter(Boolean));
+  const b = new Set(after.split("\n").map((l) => l.trim()).filter(Boolean));
+  const added = [...b].filter((l) => !a.has(l)).map((l) => `+ ${l}`);
+  const removed = [...a].filter((l) => !b.has(l)).map((l) => `- ${l}`);
+  return [...added, ...removed].join("\n");
+}
+
+// 找出回复中引用的附图文件；仅允许运行临时目录内的文件
+function findAttachments(reply) {
   const wanted = new Map();
-  for (const m of reply.matchAll(re)) {
+  for (const m of reply.matchAll(ATTACHMENT_RE)) {
     const name = m[2].replace(/^\/+/, "");
     if (wanted.has(name)) continue;
     const file = [files.attachments, files.output].map((d) => join(d, name))
       .find((p) => p.startsWith(TEMP) && existsSync(p) && statSync(p).isFile());
     if (file) wanted.set(name, file);
   }
-  const uploaded = uploadAttachments([...wanted].map(([name, file]) => ({ name, file })), meta);
-  return reply.replace(re, (all, alt, raw) => {
+  return wanted;
+}
+
+function rewriteAttachments(reply, wanted, uploaded) {
+  return reply.replace(ATTACHMENT_RE, (all, alt, raw) => {
     const name = raw.replace(/^\/+/, "");
     if (!wanted.has(name)) return `（附图缺失：${name}）`;
     if (!uploaded) return `（附图上传失败：${name}）`;
@@ -686,7 +749,18 @@ function finish() {
       reply = String(JSON.parse(readFileSync(files.exec, "utf8")).result ?? "").trim();
     } catch {}
   }
-  parts.push(processReply(reply || "执行未返回结果。", meta));
+  reply ||= "执行未返回结果。";
+
+  // 附图与项目备忘
+  const wanted = findAttachments(reply);
+  const orig = readText(files.projectNotesOrig);
+  const mine = readText(files.projectNotes);
+  // 仅在条目实际增删时视为修改
+  const diffText = notesDiff(orig, mine);
+  const notesChanged = diffText !== "";
+  const notes = notesChanged && meta.canWriteProjectNotes ? { orig, mine } : null;
+  const uploaded = commitAssets([...wanted].map(([name, file]) => ({ name, file })), notes, meta);
+  parts.push(rewriteAttachments(reply, wanted, uploaded));
 
   const ahead = Number(tryGit("rev-list", "--count", `${meta.startSha}..HEAD`) ?? 0);
   if (ahead > 0) {
@@ -708,6 +782,24 @@ function finish() {
     }
   }
   if (env.ARTIFACT_URL) parts.push(`运行产物：[下载](${env.ARTIFACT_URL})`);
+
+  if (notesChanged) {
+    const diff = "```diff\n" + diffText + "\n```";
+    if (!meta.canWriteProjectNotes) {
+      parts.push(`<details><summary>项目备忘修改建议（本次运行无权保存）</summary>\n\n${diff}\n\n</details>`);
+    } else if (uploaded?.merged != null) {
+      parts.push(`<details><summary>项目备忘已更新</summary>\n\n${diff}\n\n</details>`);
+    } else {
+      parts.push("项目备忘更新失败，详见运行记录。");
+    }
+  }
+  const thread = readText(files.threadNotes);
+  if (thread) {
+    parts.push(`<details><summary>本帖备忘</summary>\n\n<!-- claude-notes -->\n${thread}\n<!-- /claude-notes -->\n\n</details>`);
+  } else if (readText(files.threadNotesOrig)) {
+    // 备忘被清空时保留空区块，避免读取到更早的备忘
+    parts.push("<!-- claude-notes -->\n\n<!-- /claude-notes -->");
+  }
 
   updateStatus(meta, {
     header: meta.header.replace("正在执行。", "执行已完成。"),

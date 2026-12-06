@@ -289,12 +289,28 @@ function fetchBranch(branch) {
   return sha;
 }
 
-// 整理 issue 或 PR 的讨论，供执行时参考
+// 整理 issue 或 PR 的讨论，供执行时参考；去除审查状态数据，保留正文
 function writeContext(subject, comments) {
+  const strip = (body) => (body ?? "").replace(STATE_RE, "").trim();
   const lines = [`# ${subject.title}`, "", subject.body || "（无描述）", "", "## 评论", ""];
   for (const c of comments) {
-    if (STATE_RE.test(c.body ?? "")) continue;
-    lines.push(`### ${c.user.login}（${c.created_at}）`, "", c.body ?? "", "");
+    lines.push(`### ${c.user.login}（${c.created_at}）`, "", strip(c.body), "");
+  }
+  if (env.IS_PR === "true") {
+    const slurp = (path) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", path])).flat();
+    const reviews = slurp(`repos/${REPO}/pulls/${NUMBER}/reviews?per_page=100`).filter((r) => r.body);
+    const lineComments = slurp(`repos/${REPO}/pulls/${NUMBER}/comments?per_page=100`);
+    if (reviews.length) {
+      lines.push("## 审查", "");
+      for (const r of reviews) lines.push(`### ${r.user.login}（${r.submitted_at}，${r.state}）`, "", r.body, "");
+    }
+    if (lineComments.length) {
+      lines.push("## 代码行评论", "");
+      for (const c of lineComments) {
+        const line = c.line ?? c.original_line;
+        lines.push(`### ${c.user.login}（${c.created_at}）\`${c.path}\`${line ? ` 第 ${line} 行` : ""}`, "", c.body ?? "", "");
+      }
+    }
   }
   writeFileSync(files.context, lines.join("\n"));
 }
@@ -455,7 +471,8 @@ function review({ meta, pr, comment, comments, needsReview }) {
   const rejudge = state.findings.filter((f) => focusSet.has(f.file) || explained.has(f.id));
 
   // 三、AI 只读审查
-  if (focus.length || rejudge.length) {
+  const reviewed = focus.length || rejudge.length;
+  if (reviewed) {
     const dir = join(files.review, "code");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "pr.diff"), git("diff", `${base}...${head}`));
@@ -502,6 +519,10 @@ function review({ meta, pr, comment, comments, needsReview }) {
     "-f", "context=Claude 安全审查", "-f", `description=${state.passed ? "已通过" : "未通过"}`]);
 
   const prefix = notice ? `${notice}\n\n` : "";
+  const scope = [
+    focus.length ? `本次审查 ${focus.length} 个文件` : "",
+    rejudge.length ? `重新判定 ${rejudge.length} 项问题` : "",
+  ].filter(Boolean).join("，");
   const findingsText = formatFindings(state.findings);
   if (!state.passed) {
     return stop([
@@ -515,7 +536,11 @@ function review({ meta, pr, comment, comments, needsReview }) {
   return {
     proceed: true,
     instruction: state.pending,
-    header: [`${prefix}安全审查已通过。正在执行。`, findingsText, `执行指令：${state.pending}`].filter(Boolean).join("\n\n"),
+    header: [
+      `${prefix}${reviewed ? `安全审查已通过（${scope}）。` : "该提交已于此前通过安全审查，本次未重新审查。"}正在执行。`,
+      findingsText,
+      `执行指令：${state.pending}`,
+    ].filter(Boolean).join("\n\n"),
   };
 }
 

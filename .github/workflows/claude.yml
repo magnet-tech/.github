@@ -1,4 +1,10 @@
 # Claude 可复用工作流。各仓库通过调用文件引用，用法见文件末尾。
+#
+# 场景：
+#   issue：由 claude-code-action 处理；有提交时自动创建 PR。
+#   主仓库分支的 PR：由 claude-code-action 在原分支上处理。
+#   fork 的 PR：从主仓库获取 PR 代码；作者无写权限时先经安全审查，通过后执行，
+#     修改推送至 claude/pr-编号 分支。
 name: Claude
 
 on:
@@ -24,6 +30,10 @@ on:
         description: Node.js 版本
         type: string
         default: "24"
+      scripts_ref:
+        description: magnet-tech/.github 中辅助脚本的版本
+        type: string
+        default: main
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
         required: true
@@ -36,37 +46,59 @@ jobs:
       github.event.sender.login == inputs.trigger_user &&
       contains(github.event.comment.body || github.event.review.body || github.event.issue.body, '@claude')
     runs-on: ubuntu-latest
+    # 同一 issue 或 PR 的运行依次进行，避免审查状态冲突
+    concurrency:
+      group: claude-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    env:
+      REPO: ${{ github.repository }}
+      NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+      IS_PR: ${{ (github.event.issue.pull_request || github.event.pull_request) && 'true' || 'false' }}
+      COMMENT_BODY: ${{ github.event.comment.body || github.event.review.body || github.event.issue.body }}
+      COMMENT_ID: ${{ github.event.comment.id || github.event.review.id }}
+      COMMENT_KIND: ${{ github.event_name }}
+      MODEL: ${{ contains(github.event.comment.body || github.event.review.body || github.event.issue.body, 'opus') && inputs.opus_model || inputs.default_model }}
+      EFFORT: ${{ inputs.effort }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version }}
 
+      - name: 获取辅助脚本
+        run: >-
+          curl -fsSL -o "$RUNNER_TEMP/fork-pr.mjs"
+          "https://raw.githubusercontent.com/magnet-tech/.github/${{ inputs.scripts_ref }}/claude/fork-pr.mjs"
+
+      - name: 判断场景
+        id: ctx
+        run: node "$RUNNER_TEMP/fork-pr.mjs" context
+
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ steps.ctx.outputs.mode == 'fork' && '0' || '1' }}
+
+      # ---------- issue 与主仓库分支的 PR ----------
+
       - name: 运行 Claude
         id: claude
+        if: steps.ctx.outputs.mode != 'fork'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          # 触发者已限定为单一用户，允许处理组织成员 fork 的 PR
-          allow_fork_prs: "true"
           claude_args: >-
-            --model ${{ contains(github.event.comment.body || github.event.review.body || github.event.issue.body, 'opus') && inputs.opus_model || inputs.default_model }}
+            --model ${{ env.MODEL }}
             --effort ${{ inputs.effort }}
             --permission-mode auto
 
       - name: 为 issue 分支创建 PR
         if: >-
-          github.event.issue && !github.event.issue.pull_request &&
+          steps.ctx.outputs.mode == 'issue' &&
           steps.claude.outputs.branch_name != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          NUMBER: ${{ github.event.issue.number }}
           BRANCH: ${{ steps.claude.outputs.branch_name }}
           BASE: ${{ github.event.repository.default_branch }}
           ASSIGNEE: ${{ inputs.trigger_user }}
@@ -85,6 +117,54 @@ jobs:
             gh api -X PATCH "repos/$REPO/issues/$pr_number" --input - >/dev/null
           gh api "repos/$REPO/issues/$NUMBER/comments" \
             -f body="已创建 PR：$(jq -r .html_url <<<"$pr")" >/dev/null
+
+      # ---------- fork 的 PR ----------
+
+      - name: 安装 Claude Code
+        if: steps.ctx.outputs.mode == 'fork'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: 安全审查
+        id: review
+        if: steps.ctx.outputs.mode == 'fork'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: node "$RUNNER_TEMP/fork-pr.mjs" review
+
+      - name: 执行指令
+        if: steps.review.outputs.proceed == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          node "$RUNNER_TEMP/fork-pr.mjs" prompt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          claude -p --model "$MODEL" --effort "$EFFORT" --permission-mode auto \
+            --output-format json < "$RUNNER_TEMP/claude-prompt.md" > "$RUNNER_TEMP/claude-exec.json"
+
+      - name: 上传运行产物
+        id: artifact
+        if: always() && steps.review.outputs.proceed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-output
+          path: ${{ runner.temp }}/claude-output
+          if-no-files-found: ignore
+
+      - name: 发布结果
+        if: steps.review.outputs.proceed == 'true'
+        env:
+          STATUS_COMMENT_ID: ${{ steps.review.outputs.comment_id }}
+          PR_HEAD: ${{ steps.review.outputs.pr_head }}
+          REMOTE_WORK: ${{ steps.review.outputs.remote_work }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: node "$RUNNER_TEMP/fork-pr.mjs" finish
+
+      - name: 标记运行失败
+        if: failure() && steps.review.outputs.comment_id != ''
+        env:
+          STATUS_COMMENT_ID: ${{ steps.review.outputs.comment_id }}
+        run: node "$RUNNER_TEMP/fork-pr.mjs" fail
 
 # 调用文件示例（放在各仓库的 .github/workflows/claude.yml）：
 #
@@ -105,6 +185,7 @@ jobs:
 #       contents: write
 #       pull-requests: write
 #       issues: write
+#       statuses: write
 #       id-token: write
 #       actions: read
 #     secrets:

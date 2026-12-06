@@ -1,0 +1,111 @@
+# Claude 可复用工作流。各仓库通过调用文件引用，用法见文件末尾。
+name: Claude
+
+on:
+  workflow_call:
+    inputs:
+      trigger_user:
+        description: 允许触发的 GitHub 用户名
+        type: string
+        default: yzkrz
+      default_model:
+        description: 未指定 opus 时使用的模型
+        type: string
+        default: claude-sonnet-5-5
+      opus_model:
+        description: 内容包含 opus 时使用的模型
+        type: string
+        default: claude-opus-5-5
+      effort:
+        description: 思考强度
+        type: string
+        default: high
+      node_version:
+        description: Node.js 版本
+        type: string
+        default: "24"
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+
+jobs:
+  claude:
+    # 仅限指定用户触发，且内容须包含 @claude
+    if: >-
+      github.actor == inputs.trigger_user &&
+      github.event.sender.login == inputs.trigger_user &&
+      contains(github.event.comment.body || github.event.review.body || github.event.issue.body, '@claude')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: 运行 Claude
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # 触发者已限定为单一用户，允许处理组织成员 fork 的 PR
+          allow_fork_prs: "true"
+          claude_args: >-
+            --model ${{ contains(github.event.comment.body || github.event.review.body || github.event.issue.body, 'opus') && inputs.opus_model || inputs.default_model }}
+            --effort ${{ inputs.effort }}
+            --permission-mode auto
+
+      - name: 为 issue 分支创建 PR
+        if: >-
+          github.event.issue && !github.event.issue.pull_request &&
+          steps.claude.outputs.branch_name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          BRANCH: ${{ steps.claude.outputs.branch_name }}
+          BASE: ${{ github.event.repository.default_branch }}
+          ASSIGNEE: ${{ inputs.trigger_user }}
+        run: |
+          # 分支无新提交时不创建 PR
+          ahead=$(gh api "repos/$REPO/compare/$BASE...$BRANCH" --jq .ahead_by 2>/dev/null) || exit 0
+          [ "$ahead" -gt 0 ] || exit 0
+          [ -z "$(gh api "repos/$REPO/pulls?head=${REPO%/*}:$BRANCH" --jq '.[].number')" ] || exit 0
+
+          issue=$(gh api "repos/$REPO/issues/$NUMBER")
+          pr=$(gh api "repos/$REPO/pulls" -f head="$BRANCH" -f base="$BASE" \
+            -f title="$(jq -r .title <<<"$issue")" -f body="Closes #$NUMBER")
+          pr_number=$(jq -r .number <<<"$pr")
+
+          jq --arg user "$ASSIGNEE" '{assignees: [$user], labels: [.labels[].name], milestone: .milestone.number}' <<<"$issue" |
+            gh api -X PATCH "repos/$REPO/issues/$pr_number" --input - >/dev/null
+          gh api "repos/$REPO/issues/$NUMBER/comments" \
+            -f body="已创建 PR：$(jq -r .html_url <<<"$pr")" >/dev/null
+
+# 调用文件示例（放在各仓库的 .github/workflows/claude.yml）：
+#
+# name: Claude
+# on:
+#   issue_comment:
+#     types: [created]
+#   pull_request_review_comment:
+#     types: [created]
+#   pull_request_review:
+#     types: [submitted]
+#   issues:
+#     types: [opened]
+# jobs:
+#   claude:
+#     uses: magnet-tech/.github/.github/workflows/claude.yml@main
+#     permissions:
+#       contents: write
+#       pull-requests: write
+#       issues: write
+#       id-token: write
+#       actions: read
+#     secrets:
+#       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
